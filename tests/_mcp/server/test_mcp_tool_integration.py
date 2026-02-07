@@ -21,6 +21,12 @@ from marimo._ai._tools.tools.datasource import (
     GetDatabaseTables,
     GetDatabaseTablesArgs,
 )
+from marimo._ai._tools.tools.editing import (
+    EditCell,
+    EditCellArgs,
+    RunCells,
+    RunCellsArgs,
+)
 from marimo._ai._tools.tools.errors import (
     GetNotebookErrors,
     GetNotebookErrorsArgs,
@@ -560,3 +566,241 @@ class TestMCPToolContract:
         result = await fn(EmptyArgs())
         assert isinstance(result, dict)
         assert not is_dataclass(result)
+
+
+# ---------------------------------------------------------------------------
+# TestEditCell
+# ---------------------------------------------------------------------------
+class TestEditCell:
+    """EditCell updates cell code without triggering execution."""
+
+    @pytest.mark.asyncio
+    async def test_updates_cell_code(self):
+        ctx = make_tool_context_with_session(
+            cells={
+                CELL_1: "x = 1",
+                CELL_2: "y = x + 1",
+            },
+        )
+        tool = EditCell(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            EditCellArgs(session_id=SESSION_ID, cell_id=CELL_1, code="x = 42")
+        )
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+        assert result["cell_id"] == CELL_1
+
+        # Verify SyncGraphCommand was dispatched
+        session = ctx.get_session(SESSION_ID)
+        session.put_control_request.assert_called_once()
+        call_args = session.put_control_request.call_args
+        command = call_args[0][0]
+
+        from marimo._runtime.commands import SyncGraphCommand
+
+        assert isinstance(command, SyncGraphCommand)
+        # run_ids should be empty (no execution)
+        assert command.run_ids == []
+        assert command.delete_ids == []
+        # The cell map should have the updated code for CELL_1
+        assert command.cells[CELL_1] == "x = 42"
+        # Other cells should retain their original code
+        assert command.cells[CELL_2] == "y = x + 1"
+
+    @pytest.mark.asyncio
+    async def test_invalid_cell_id(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = EditCell(ctx)
+        fn = tool.as_mcp_tool_fn()
+        with pytest.raises(ToolExecutionError, match="not found"):
+            await fn(
+                EditCellArgs(
+                    session_id=SESSION_ID,
+                    cell_id="nonexistent",
+                    code="x = 2",
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_invalid_session_id(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = EditCell(ctx)
+        fn = tool.as_mcp_tool_fn()
+        with pytest.raises(ToolExecutionError, match="not found"):
+            await fn(
+                EditCellArgs(
+                    session_id="nonexistent",
+                    cell_id=CELL_1,
+                    code="x = 2",
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_dict_args_coercion(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = EditCell(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            {"session_id": SESSION_ID, "cell_id": CELL_1, "code": "x = 99"}  # type: ignore[arg-type]
+        )
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+
+
+# ---------------------------------------------------------------------------
+# TestRunCells
+# ---------------------------------------------------------------------------
+class TestRunCells:
+    """RunCells executes specific cells or all stale cells."""
+
+    @pytest.mark.asyncio
+    async def test_run_specific_cells(self):
+        ctx = make_tool_context_with_session(
+            cells={
+                CELL_1: "x = 1",
+                CELL_2: "y = x + 1",
+            },
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            RunCellsArgs(session_id=SESSION_ID, cell_ids=[CELL_1])
+        )
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+        assert CELL_1 in result["ran_cell_ids"]
+
+        # Verify ExecuteCellsCommand was dispatched
+        session = ctx.get_session(SESSION_ID)
+        session.put_control_request.assert_called_once()
+        call_args = session.put_control_request.call_args
+        command = call_args[0][0]
+
+        from marimo._runtime.commands import ExecuteCellsCommand
+
+        assert isinstance(command, ExecuteCellsCommand)
+        assert command.cell_ids == [CELL_1]
+        assert command.codes == ["x = 1"]
+
+    @pytest.mark.asyncio
+    async def test_run_stale_cells(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(RunCellsArgs(session_id=SESSION_ID))
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+        assert result["ran_cell_ids"] == []
+
+        # Verify ExecuteStaleCellsCommand was dispatched
+        session = ctx.get_session(SESSION_ID)
+        session.put_control_request.assert_called_once()
+        call_args = session.put_control_request.call_args
+        command = call_args[0][0]
+
+        from marimo._runtime.commands import ExecuteStaleCellsCommand
+
+        assert isinstance(command, ExecuteStaleCellsCommand)
+
+    @pytest.mark.asyncio
+    async def test_run_empty_cell_ids_triggers_stale(self):
+        """Passing an empty list is equivalent to omitting cell_ids."""
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(RunCellsArgs(session_id=SESSION_ID, cell_ids=[]))
+        assert isinstance(result, dict)
+
+        session = ctx.get_session(SESSION_ID)
+        call_args = session.put_control_request.call_args
+        command = call_args[0][0]
+
+        from marimo._runtime.commands import ExecuteStaleCellsCommand
+
+        assert isinstance(command, ExecuteStaleCellsCommand)
+
+    @pytest.mark.asyncio
+    async def test_run_multiple_cells(self):
+        ctx = make_tool_context_with_session(
+            cells={
+                CELL_1: "x = 1",
+                CELL_2: "y = x + 1",
+            },
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            RunCellsArgs(session_id=SESSION_ID, cell_ids=[CELL_1, CELL_2])
+        )
+        assert isinstance(result, dict)
+        assert len(result["ran_cell_ids"]) == 2
+
+        session = ctx.get_session(SESSION_ID)
+        call_args = session.put_control_request.call_args
+        command = call_args[0][0]
+
+        from marimo._runtime.commands import ExecuteCellsCommand
+
+        assert isinstance(command, ExecuteCellsCommand)
+        assert command.cell_ids == [CELL_1, CELL_2]
+        assert command.codes == ["x = 1", "y = x + 1"]
+
+    @pytest.mark.asyncio
+    async def test_invalid_cell_id(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        with pytest.raises(ToolExecutionError, match="not found"):
+            await fn(
+                RunCellsArgs(session_id=SESSION_ID, cell_ids=["nonexistent"])
+            )
+
+    @pytest.mark.asyncio
+    async def test_invalid_session_id(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        with pytest.raises(ToolExecutionError, match="not found"):
+            await fn(RunCellsArgs(session_id="nonexistent"))
+
+    @pytest.mark.asyncio
+    async def test_dict_args_coercion(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            {"session_id": SESSION_ID, "cell_ids": [CELL_1]}  # type: ignore[arg-type]
+        )
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+
+    @pytest.mark.asyncio
+    async def test_dict_args_no_cell_ids(self):
+        """Dict args with no cell_ids should run stale cells."""
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = RunCells(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            {"session_id": SESSION_ID}  # type: ignore[arg-type]
+        )
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
