@@ -21,6 +21,10 @@ from marimo._ai._tools.tools.datasource import (
     GetDatabaseTables,
     GetDatabaseTablesArgs,
 )
+from marimo._ai._tools.tools.dependency_graph import (
+    GetDependencyGraph,
+    GetDependencyGraphArgs,
+)
 from marimo._ai._tools.tools.errors import (
     GetNotebookErrors,
     GetNotebookErrorsArgs,
@@ -35,7 +39,11 @@ from marimo._ai._tools.tools_registry import SUPPORTED_BACKEND_AND_MCP_TOOLS
 from marimo._ai._tools.types import EmptyArgs
 from marimo._ai._tools.utils.exceptions import ToolExecutionError
 from marimo._messaging.cell_output import CellChannel, CellOutput
-from marimo._messaging.notification import VariableValue
+from marimo._messaging.notification import (
+    VariableDeclarationNotification,
+    VariablesNotification,
+    VariableValue,
+)
 from marimo._types.ids import CellId_t
 from tests._mcp.server.conftest import (
     make_cell_notification,
@@ -438,6 +446,96 @@ class TestGetTablesAndVariables:
             {"session_id": SESSION_ID, "variable_names": []}  # type: ignore[arg-type]
         )
         assert isinstance(result, dict)
+
+
+# ---------------------------------------------------------------------------
+# TestGetDependencyGraph
+# ---------------------------------------------------------------------------
+class TestGetDependencyGraph:
+    """GetDependencyGraph returns variable-to-cell mappings."""
+
+    @pytest.mark.asyncio
+    async def test_variables_declared_by_different_cells(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1", CELL_2: "y = x + 1"},
+        )
+        # Set up variable notifications on the session view
+        session = ctx.get_session(SESSION_ID)
+        session.session_view.variable_notifications = VariablesNotification(
+            variables=[
+                VariableDeclarationNotification(
+                    name="x", declared_by=[CELL_1], used_by=[CELL_2]
+                ),
+                VariableDeclarationNotification(
+                    name="y", declared_by=[CELL_2], used_by=[]
+                ),
+            ]
+        )
+        tool = GetDependencyGraph(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(GetDependencyGraphArgs(session_id=SESSION_ID))
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+        assert result["total_variables"] == 2
+        variables = result["variables"]
+        assert len(variables) == 2
+        # Check first variable
+        assert variables[0]["name"] == "x"
+        assert variables[0]["declared_by"] == [CELL_1]
+        assert variables[0]["used_by"] == [CELL_2]
+        # Check second variable
+        assert variables[1]["name"] == "y"
+        assert variables[1]["declared_by"] == [CELL_2]
+        assert variables[1]["used_by"] == []
+
+    @pytest.mark.asyncio
+    async def test_empty_graph(self):
+        ctx = make_tool_context_with_session()
+        tool = GetDependencyGraph(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(GetDependencyGraphArgs(session_id=SESSION_ID))
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+        assert result["total_variables"] == 0
+        assert result["variables"] == []
+
+    @pytest.mark.asyncio
+    async def test_dict_args_coercion(self):
+        ctx = make_tool_context_with_session()
+        tool = GetDependencyGraph(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn({"session_id": SESSION_ID})  # type: ignore[arg-type]
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+
+    @pytest.mark.asyncio
+    async def test_variable_used_by_multiple_cells(self):
+        cell_3: CellId_t = "cell-003"
+        ctx = make_tool_context_with_session(
+            cells={
+                CELL_1: "x = 1",
+                CELL_2: "y = x + 1",
+            },
+        )
+        session = ctx.get_session(SESSION_ID)
+        session.session_view.variable_notifications = VariablesNotification(
+            variables=[
+                VariableDeclarationNotification(
+                    name="x",
+                    declared_by=[CELL_1],
+                    used_by=[CELL_2, cell_3],
+                ),
+            ]
+        )
+        tool = GetDependencyGraph(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(GetDependencyGraphArgs(session_id=SESSION_ID))
+        assert isinstance(result, dict)
+        assert result["total_variables"] == 1
+        var = result["variables"][0]
+        assert var["name"] == "x"
+        assert var["declared_by"] == [CELL_1]
+        assert var["used_by"] == [CELL_2, cell_3]
 
 
 # ---------------------------------------------------------------------------
