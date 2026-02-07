@@ -13,29 +13,12 @@ from starlette.requests import HTTPConnection
 from starlette.testclient import TestClient
 
 from marimo._mcp.server.main import setup_mcp_server
-from marimo._server.api.middleware import AuthBackend
 from tests._server.mocks import get_mock_session_manager
 
 
-def create_test_app() -> Starlette:
-    """Create a test Starlette app with MCP server."""
-    app = Starlette(
-        middleware=[
-            Middleware(
-                AuthenticationMiddleware,
-                backend=AuthBackend(should_authenticate=False),
-            ),
-        ],
-    )
-    app.state.session_manager = get_mock_session_manager()
-    setup_mcp_server(app)
-    return app
-
-
-def test_mcp_server_starts_up():
+def test_mcp_server_starts_up(create_mcp_test_app):
     """Test that MCP server can be set up and routes are registered."""
-    app = create_test_app()
-    client = TestClient(app)
+    app = create_mcp_test_app()
 
     # Verify the MCP server is mounted
     assert hasattr(app.state, "mcp")
@@ -46,7 +29,6 @@ def test_mcp_server_starts_up():
 
 async def test_mcp_server_requires_edit_scope():
     """Test that MCP server validates 'edit' scope is present."""
-    app = create_test_app()
 
     # Mock a request without edit scope
     class MockAuthBackend:
