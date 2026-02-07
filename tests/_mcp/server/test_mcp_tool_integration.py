@@ -10,6 +10,8 @@ import pytest
 pytest.importorskip("mcp", reason="MCP requires Python 3.10+")
 
 from marimo._ai._tools.tools.cells import (
+    GetBatchCellOutputs,
+    GetBatchCellOutputsArgs,
     GetCellOutputArgs,
     GetCellOutputs,
     GetCellRuntimeData,
@@ -168,6 +170,62 @@ class TestGetLightweightCellMap:
         assert result["total_cells"] == 1
 
     @pytest.mark.asyncio
+    async def test_runtime_state_fields(self):
+        """Cell map includes runtime_state, has_output, has_console_output."""
+        visual = CellOutput(
+            channel=CellChannel.OUTPUT,
+            mimetype="text/html",
+            data="<h1>Hi</h1>",
+        )
+        console = [CellOutput.stdout("hello")]
+        ctx = make_tool_context_with_session(
+            cells={
+                CELL_1: "x = 1",
+                CELL_2: "y = 2",
+            },
+            cell_notifications={
+                CELL_1: make_cell_notification(
+                    CELL_1,
+                    status="idle",
+                    output=visual,
+                    console=console,
+                ),
+                CELL_2: make_cell_notification(
+                    CELL_2,
+                    status="running",
+                ),
+            },
+        )
+        tool = GetLightweightCellMap(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(GetLightweightCellMapArgs(session_id=SESSION_ID))
+        cells = result["cells"]
+
+        # Cell 1: idle, has output & console
+        assert cells[0]["runtime_state"] == "idle"
+        assert cells[0]["has_output"] is True
+        assert cells[0]["has_console_output"] is True
+
+        # Cell 2: running, no output or console
+        assert cells[1]["runtime_state"] == "running"
+        assert cells[1]["has_output"] is False
+        assert cells[1]["has_console_output"] is False
+
+    @pytest.mark.asyncio
+    async def test_runtime_state_no_notification(self):
+        """Cells without notifications have None state and False flags."""
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+        )
+        tool = GetLightweightCellMap(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(GetLightweightCellMapArgs(session_id=SESSION_ID))
+        cell = result["cells"][0]
+        assert cell["runtime_state"] is None
+        assert cell["has_output"] is False
+        assert cell["has_console_output"] is False
+
+    @pytest.mark.asyncio
     async def test_invalid_session(self):
         ctx = make_tool_context_with_session()
         tool = GetLightweightCellMap(ctx)
@@ -316,6 +374,112 @@ class TestGetCellOutputs:
             {"session_id": SESSION_ID, "cell_id": CELL_1}  # type: ignore[arg-type]
         )
         assert isinstance(result, dict)
+
+
+# ---------------------------------------------------------------------------
+# TestGetBatchCellOutputs
+# ---------------------------------------------------------------------------
+class TestGetBatchCellOutputs:
+    """GetBatchCellOutputs returns outputs for multiple cells at once."""
+
+    @pytest.mark.asyncio
+    async def test_batch_outputs(self):
+        visual_1 = CellOutput(
+            channel=CellChannel.OUTPUT,
+            mimetype="text/html",
+            data="<h1>Cell 1</h1>",
+        )
+        visual_2 = CellOutput(
+            channel=CellChannel.OUTPUT,
+            mimetype="text/plain",
+            data="Cell 2 output",
+        )
+        console_1 = [CellOutput.stdout("stdout from cell 1")]
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1", CELL_2: "y = 2"},
+            cell_notifications={
+                CELL_1: make_cell_notification(
+                    CELL_1, output=visual_1, console=console_1
+                ),
+                CELL_2: make_cell_notification(CELL_2, output=visual_2),
+            },
+        )
+        tool = GetBatchCellOutputs(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            GetBatchCellOutputsArgs(
+                session_id=SESSION_ID, cell_ids=[CELL_1, CELL_2]
+            )
+        )
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
+        outputs = result["outputs"]
+        assert CELL_1 in outputs
+        assert CELL_2 in outputs
+        assert (
+            outputs[CELL_1]["visual_output"]["visual_output"]
+            == "<h1>Cell 1</h1>"
+        )
+        assert (
+            outputs[CELL_1]["visual_output"]["visual_mimetype"] == "text/html"
+        )
+        assert (
+            "stdout from cell 1"
+            in outputs[CELL_1]["console_outputs"]["stdout"]
+        )
+        assert (
+            outputs[CELL_2]["visual_output"]["visual_output"]
+            == "Cell 2 output"
+        )
+
+    @pytest.mark.asyncio
+    async def test_batch_missing_cell_error(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+            cell_notifications={
+                CELL_1: make_cell_notification(CELL_1),
+            },
+        )
+        tool = GetBatchCellOutputs(ctx)
+        fn = tool.as_mcp_tool_fn()
+        with pytest.raises(ToolExecutionError, match="not found"):
+            await fn(
+                GetBatchCellOutputsArgs(
+                    session_id=SESSION_ID, cell_ids=[CELL_1, "nonexistent"]
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_batch_empty_cell_ids(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+            cell_notifications={
+                CELL_1: make_cell_notification(CELL_1),
+            },
+        )
+        tool = GetBatchCellOutputs(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            GetBatchCellOutputsArgs(session_id=SESSION_ID, cell_ids=[])
+        )
+        assert isinstance(result, dict)
+        assert result["outputs"] == {}
+
+    @pytest.mark.asyncio
+    async def test_batch_dict_args_coercion(self):
+        ctx = make_tool_context_with_session(
+            cells={CELL_1: "x = 1"},
+            cell_notifications={
+                CELL_1: make_cell_notification(CELL_1),
+            },
+        )
+        tool = GetBatchCellOutputs(ctx)
+        fn = tool.as_mcp_tool_fn()
+        result = await fn(
+            {"session_id": SESSION_ID, "cell_ids": [CELL_1]}  # type: ignore[arg-type]
+        )
+        assert isinstance(result, dict)
+        assert result["status"] == "success"
 
 
 # ---------------------------------------------------------------------------

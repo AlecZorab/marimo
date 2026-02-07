@@ -5,6 +5,7 @@ from typing import Any
 
 from marimo._ai._tools.base import ToolBase
 from marimo._ai._tools.tools.cells import (
+    GetBatchCellOutputs,
     GetCellOutputs,
     GetCellRuntimeData,
     GetLightweightCellMap,
@@ -21,6 +22,7 @@ SUPPORTED_BACKEND_AND_MCP_TOOLS: list[type[ToolBase[Any, Any]]] = [
     GetActiveNotebooks,
     GetCellRuntimeData,
     GetCellOutputs,
+    GetBatchCellOutputs,
     GetLightweightCellMap,
     GetTablesAndVariables,
     GetDatabaseTables,

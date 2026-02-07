@@ -44,6 +44,9 @@ class LightweightCellInfo:
     preview: str
     line_count: int
     cell_type: SupportedCellType
+    runtime_state: Optional[str] = None
+    has_output: bool = False
+    has_console_output: bool = False
 
 
 @dataclass
@@ -156,6 +159,7 @@ class GetLightweightCellMap(
         # Validate preview_lines
         preview_lines = max(1, min(50, args.preview_lines))
 
+        session_view = session.session_view
         cells: list[LightweightCellInfo] = []
         for cell_data in cell_manager.cell_data():
             code_lines = cell_data.code.split("\n")
@@ -164,6 +168,20 @@ class GetLightweightCellMap(
             # Determine cell type using compiled cell info when available
             cell_type = self._get_cell_type(cell_data)
 
+            # Get runtime state from cell notifications
+            cell_notif = session_view.cell_notifications.get(cell_data.cell_id)
+            runtime_state: Optional[str] = None
+            has_output = False
+            has_console_output = False
+            if cell_notif is not None:
+                runtime_state = cell_notif.status
+                has_output = cell_notif.output is not None
+                console = cell_notif.console
+                if isinstance(console, list):
+                    has_console_output = len(console) > 0
+                else:
+                    has_console_output = console is not None
+
             # Add cell to cell map
             cells.append(
                 LightweightCellInfo(
@@ -171,6 +189,9 @@ class GetLightweightCellMap(
                     preview=preview,
                     line_count=len(code_lines),
                     cell_type=cell_type,
+                    runtime_state=runtime_state,
+                    has_output=has_output,
+                    has_console_output=has_console_output,
                 )
             )
 
@@ -344,6 +365,25 @@ class GetCellRuntimeData(
         return cell_variables
 
 
+@dataclass
+class GetBatchCellOutputsArgs:
+    session_id: SessionId
+    cell_ids: list[CellId_t] = field(default_factory=list)
+
+
+@dataclass
+class BatchCellOutputEntry:
+    visual_output: CellVisualOutput = field(default_factory=CellVisualOutput)
+    console_outputs: MarimoCellConsoleOutputs = field(
+        default_factory=MarimoCellConsoleOutputs
+    )
+
+
+@dataclass
+class GetBatchCellOutputsOutput(SuccessResult):
+    outputs: dict[str, BatchCellOutputEntry] = field(default_factory=dict)
+
+
 class GetCellOutputs(ToolBase[GetCellOutputArgs, GetCellOutputOutput]):
     """Get cell execution output including visual display and console streams.
 
@@ -414,3 +454,74 @@ class GetCellOutputs(ToolBase[GetCellOutputArgs, GetCellOutputOutput]):
             return data
         else:
             return str(data)
+
+
+class GetBatchCellOutputs(
+    ToolBase[GetBatchCellOutputsArgs, GetBatchCellOutputsOutput]
+):
+    """Get outputs for multiple cells in a single call.
+
+    This tool retrieves visual and console outputs for a batch of cells,
+    reducing round-trips when you need outputs from several cells at once.
+
+    Args:
+        session_id: The session ID of the notebook from get_active_notebooks
+        cell_ids: List of cell IDs to get outputs for from get_lightweight_cell_map
+
+    Returns:
+        A mapping from cell_id to its visual output and console streams.
+    """
+
+    guidelines = ToolGuidelines(
+        when_to_use=[
+            "When you need outputs from multiple cells at once",
+            "To efficiently gather outputs without repeated single-cell calls",
+        ],
+        prerequisites=[
+            "You must have a valid session id from an active notebook",
+            "You must have valid cell ids from get_lightweight_cell_map",
+        ],
+    )
+
+    def handle(
+        self, args: GetBatchCellOutputsArgs
+    ) -> GetBatchCellOutputsOutput:
+        context = self.context
+        session = context.get_session(args.session_id)
+        session_view = session.session_view
+
+        outputs: dict[str, BatchCellOutputEntry] = {}
+        for cell_id in args.cell_ids:
+            cell_notif = session_view.cell_notifications.get(cell_id)
+            if cell_notif is None:
+                raise ToolExecutionError(
+                    f"Cell {cell_id} not found in session {args.session_id}",
+                    code="CELL_NOT_FOUND",
+                    is_retryable=False,
+                    suggested_fix="Use get_lightweight_cell_map to find valid cell IDs",
+                )
+
+            visual_output = None
+            visual_mimetype = None
+            if cell_notif.output:
+                data = cell_notif.output.data
+                visual_output = data if isinstance(data, str) else str(data)
+                visual_mimetype = cell_notif.output.mimetype
+
+            console_outputs = context.get_cell_console_outputs(cell_notif)
+
+            outputs[cell_id] = BatchCellOutputEntry(
+                visual_output=CellVisualOutput(
+                    visual_output=visual_output,
+                    visual_mimetype=visual_mimetype,
+                ),
+                console_outputs=console_outputs,
+            )
+
+        return GetBatchCellOutputsOutput(
+            outputs=outputs,
+            next_steps=[
+                "Review visual_output for each cell to see what was displayed",
+                "Check stdout/stderr for print statements and warnings",
+            ],
+        )
